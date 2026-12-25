@@ -20,7 +20,7 @@ from desktop_profile import ASSETS, guest_root, load_profile, profile_digest
 from desktop_setup import Writer, require_termux, run
 from jsonc_settings import merge as merge_settings, parse as parse_settings
 from keyring_setup import CODE_GUARD
-from vscode_runtime import inspect_runtime
+from vscode_runtime import code_process_running, inspect_runtime
 
 
 OFFICE_ID = "cweijan.vscode-office"
@@ -39,6 +39,8 @@ EDITOR_SETTING = "workbench.editorAssociations"
 DOCK_PACKAGE = "com.scisaga.tabletvscode"
 DOCK_HOME = ".local/libexec/tablet-vscode"
 DOCK_EXTENSION = "scisaga.tablet-vscode-windows"
+CODE_UPDATE_JOB_ID = "177147"
+CODE_UPDATE_PERIOD_MS = "86400000"
 WIDGET_ENTRY = ".shortcuts/tasks/VS Code"
 WIDGET_PACKAGE = "com.termux.x11"
 SCM_TOUCH_MENU = "compat/scm-touch-menu"
@@ -92,6 +94,10 @@ def scoped_path(path, base):
     return path
 
 
+class LockBusy(ValueError):
+    """A managed operation already owns the requested lock."""
+
+
 @contextmanager
 def exclusive_lock(path, busy_message):
     import fcntl
@@ -101,7 +107,7 @@ def exclusive_lock(path, busy_message):
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise ValueError(busy_message) from error
+            raise LockBusy(busy_message) from error
         yield
 
 
@@ -384,16 +390,92 @@ def update_code_package(prefix, home, profile, args):
     proot = prefix / "bin/proot-distro"
     if not proot.is_file():
         raise ValueError("Missing proot-distro. Run pkg install proot-distro")
-    mode = "apply" if args.apply else "prepare" if args.prepare else "preview"
     script = (ASSETS / "guest/vscode-package-update.py").read_text(encoding="utf-8")
-    command = [proot, "login", profile["container"], "--", "/usr/bin/python3", "-",
-               mode, args.version or "", profile["code_version"]]
-    if args.apply:
-        busy = "Close the standalone Code windows normally before applying the package update"
+    command = [proot, "login", profile["container"], "--", "/usr/bin/python3", "-"]
+
+    def guest_update(mode, version, **options):
+        return json.loads(run([*command, mode, version, profile["code_version"]], script=script, **options).stdout)
+
+    target = args.version or ""
+    if args.auto:
+        root = guest_root(prefix, profile["container"])
+        if code_process_running(root):
+            return {"mode": "auto", "status": "deferred", "reason": "VS Code is running in Debian"}
+        prepared = guest_update("prepare", "", timeout=570)
+        if prepared["status"] == "current":
+            return prepared
+        target = prepared["target"]
+    elif not args.apply:
+        return guest_update("prepare" if args.prepare else "preview", target, timeout=570 if args.prepare else 75)
+
+    busy = "Close the standalone Code windows normally before applying the package update"
+    try:
         with exclusive_lock(scoped_path(home / STATE_DIR / "session.lock", home), busy), \
                 exclusive_lock(scoped_path(home / STATE_DIR / "dock-settings.lock", home), busy):
-            return json.loads(run(command, script=script).stdout)
-    return json.loads(run(command, script=script, timeout=570 if args.prepare else 75).stdout)
+            if args.auto and code_process_running(root):
+                raise LockBusy("VS Code is running in Debian")
+            return guest_update("apply", target)
+    except LockBusy as error:
+        if not args.auto:
+            raise
+        return {**prepared, "status": "deferred", "reason": str(error)}
+
+
+def schedule_code_update(prefix, home, writer, cancel):
+    scheduler = prefix / "bin/termux-job-scheduler"
+    if not scheduler.is_file():
+        raise ValueError("Install the Termux:API app and run pkg install termux-api")
+    launcher = scoped_path(home / DOCK_HOME / "update-scheduled", home)
+    log = scoped_path(home / STATE_DIR / "update.log", home)
+    job_label = f"Pending Job {CODE_UPDATE_JOB_ID}: "
+
+    def pending():
+        output = run([scheduler, "--pending"], timeout=20).stdout.strip()
+        if not output.startswith(("Pending Job ", "No jobs found", "No pending jobs")):
+            raise ValueError("Could not read scheduled jobs from the Termux:API app")
+        jobs = [line.removeprefix(job_label).split("    ", 1) for line in output.splitlines()
+                if line.startswith(job_label)]
+        if not jobs:
+            return None
+        if len(jobs) != 1 or len(jobs[0]) != 2 or jobs[0][0] != str(launcher):
+            raise ValueError(f"Termux:API job {CODE_UPDATE_JOB_ID} belongs to another script or has an invalid listing")
+        return jobs[0][1]
+
+    registered = pending()
+    if cancel:
+        if registered:
+            run([scheduler, "--cancel", "--job-id", CODE_UPDATE_JOB_ID], timeout=20)
+            if pending():
+                raise RuntimeError("Could not cancel the scheduled Code update")
+        return {"status": "unscheduled", "job_id": CODE_UPDATE_JOB_ID}
+
+    python = prefix / "bin/python"
+    if not python.is_file():
+        raise ValueError("Install native Python with pkg install python")
+    log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    job = f"""#!{prefix}/bin/bash
+set -eu
+umask 077
+export HOME={shlex.quote(str(home))} PREFIX={shlex.quote(str(prefix))}
+export PATH="$PREFIX/bin:/system/bin"
+log={shlex.quote(str(log))}
+result=$(mktemp "${{log}}.XXXXXX")
+trap 'rm -f -- "$result"' EXIT
+date -Iseconds >"$result"
+status=0
+{shlex.join([str(python), str(Path(__file__).resolve()), 'update', '--auto'])} >>"$result" 2>&1 || status=$?
+mv -fT -- "$result" "$log"
+exit "$status"
+"""
+    writer.put(launcher, job, 0o700)
+    run([scheduler, "--script", launcher, "--job-id", CODE_UPDATE_JOB_ID, "--period-ms", CODE_UPDATE_PERIOD_MS,
+         "--network", "unmetered", "--charging", "true", "--battery-not-low", "true",
+         "--storage-not-low", "true", "--persisted", "true"], timeout=20)
+    details = pending()
+    expected = (f"(periodic: {CODE_UPDATE_PERIOD_MS}ms)", "(while charging)", "(persisted)")
+    if details is None or any(setting not in details for setting in expected):
+        raise RuntimeError("Could not verify the recurring Code update and its charging constraint in Termux:API")
+    return {"status": "scheduled", "job_id": CODE_UPDATE_JOB_ID, "launcher": str(launcher), "log": str(log)}
 
 
 def extension_registry(base):
@@ -625,6 +707,9 @@ def main(argv=None):
     operation = update.add_mutually_exclusive_group()
     operation.add_argument("--prepare", action="store_true", help="refresh the Microsoft source and download Code")
     operation.add_argument("--apply", action="store_true", help="install the prepared Code package after normal exit")
+    operation.add_argument("--auto", action="store_true", help="check for a signed update and install it when Code is closed")
+    operation.add_argument("--schedule", action="store_true", help="schedule automatic Code updates via Termux:API")
+    operation.add_argument("--unschedule", action="store_true", help="cancel scheduled Code updates")
     update.add_argument("--version", help="select an exact Debian package version returned by --prepare")
     for command in (touch_menu, lifecycle):
         command.add_argument("--entry", choices=("dock", "widget"), default="dock")
@@ -648,8 +733,10 @@ def main(argv=None):
         if not root.is_dir() or base.is_symlink() or not base.resolve().is_relative_to(root.resolve()):
             raise ValueError("The configured Debian rootfs or standalone profile path is unavailable")
         writer = Writer(home, prefix, root)
+        auto = args.action == "update" and args.auto
+        schedule = args.action == "update" and (args.schedule or args.unschedule)
         lock = (exclusive_lock(scoped_path(home / STATE_DIR / "setup.lock", home), "Another standalone Code setup is running")
-                if args.apply or getattr(args, "prepare", False) else nullcontext())
+                if args.apply or (args.action == "update" and args.prepare) or auto or schedule else nullcontext())
         with lock:
             if args.action == "launcher":
                 result = shortcut(prefix, home, root, profile, writer, args)
@@ -657,6 +744,8 @@ def main(argv=None):
                 result = scm_touch_menu(home, base, prefix / "bin/bash", writer, args.apply, args.entry)
             elif args.action in ("supervise", "supervise-dock"):
                 result = supervise_launcher(home, prefix / "bin/bash", writer, args.apply, args.entry)
+            elif schedule:
+                result = schedule_code_update(prefix, home, writer, args.unschedule)
             elif args.action == "update":
                 result = update_code_package(prefix, home, profile, args)
             else:
@@ -665,7 +754,8 @@ def main(argv=None):
                     result = extensions(base, guest_base, guest, writer, args)
                 else:
                     result = chrome(prefix, root, base, guest_base, guest, writer, args)
-        print(json.dumps({"applied": args.apply, "profile_sha256": profile_digest(profile), **result,
+        print(json.dumps({"applied": args.apply or schedule or (auto and result["status"] == "installed"),
+                          "profile_sha256": profile_digest(profile), **result,
                           "changed": writer.changed, "backup": str(writer.backup) if writer.backup.exists() else None},
                          ensure_ascii=False))
         return 0

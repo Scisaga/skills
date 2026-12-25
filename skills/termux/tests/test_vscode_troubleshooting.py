@@ -147,6 +147,17 @@ class CodePackageTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires native /proc and flock")
 class NativeCodeTests(unittest.TestCase):
+    def test_code_process_guard_accepts_an_electron_process_title(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            process = root / "proc/123"
+            process.mkdir(parents=True)
+            cmdline = process / "cmdline"
+            cmdline.write_bytes(b"/usr/share/code/code --ozone-platform=x11\0")
+            self.assertTrue(runtime.code_process_running(root, process.parent))
+            cmdline.write_bytes(b"/usr/bin/other\0/usr/share/code/code\0")
+            self.assertFalse(runtime.code_process_running(root, process.parent))
+
     def test_reads_session_and_owned_process_without_dumping_arguments_or_environment(self):
         with tempfile.TemporaryDirectory() as path:
             state = Path(path) / code.STATE_DIR
@@ -179,7 +190,7 @@ class NativeCodeTests(unittest.TestCase):
             proot = home / "bin/proot-distro"
             proot.parent.mkdir()
             proot.touch()
-            args = SimpleNamespace(apply=True, prepare=False, version="1.1.0-2")
+            args = SimpleNamespace(apply=True, prepare=False, auto=False, version="1.1.0-2")
             profile = {"container": "debian", "code_version": "stable"}
             for filename in ("session.lock", "dock-settings.lock"):
                 with self.subTest(filename=filename), patch.object(code, "run") as launch:
@@ -187,3 +198,59 @@ class NativeCodeTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "Close the standalone Code windows"):
                             code.update_code_package(home, home, profile, args)
                     launch.assert_not_called()
+
+    def test_auto_update_installs_prepared_version_only_with_idle_code(self):
+        with tempfile.TemporaryDirectory() as path:
+            home = Path(path)
+            proot = home / "bin/proot-distro"
+            proot.parent.mkdir()
+            proot.touch()
+            args = SimpleNamespace(apply=False, prepare=False, auto=True, version=None)
+            profile = {"container": "debian", "code_version": "stable"}
+            prepared = SimpleNamespace(stdout='{"status":"prepared","target":"1.1.0-2"}')
+            installed = SimpleNamespace(stdout='{"status":"installed","actual":"1.1.0-2"}')
+            with patch.object(code, "run", side_effect=[prepared, installed]) as launch, \
+                    patch.object(code, "code_process_running", return_value=False):
+                self.assertEqual(code.update_code_package(home, home, profile, args)["status"], "installed")
+                self.assertEqual([call.args[0][-3:] for call in launch.call_args_list],
+                                 [["prepare", "", "stable"], ["apply", "1.1.0-2", "stable"]])
+            with patch.object(code, "run", return_value=prepared) as launch, \
+                    patch.object(code, "code_process_running", return_value=True):
+                self.assertEqual(code.update_code_package(home, home, profile, args)["status"], "deferred")
+                launch.assert_not_called()
+            with patch.object(code, "run", return_value=prepared) as launch, \
+                    patch.object(code, "code_process_running", side_effect=[False, True]):
+                self.assertEqual(code.update_code_package(home, home, profile, args)["status"], "deferred")
+                launch.assert_called_once()
+            with patch.object(code, "run", return_value=prepared) as launch, \
+                    patch.object(code, "code_process_running", return_value=False), \
+                    code.exclusive_lock(home / code.STATE_DIR / "dock-settings.lock", "unexpected lock"):
+                self.assertEqual(code.update_code_package(home, home, profile, args)["status"], "deferred")
+                launch.assert_called_once()
+
+    def test_scheduled_update_verifies_registration_and_protects_other_jobs(self):
+        with tempfile.TemporaryDirectory() as path:
+            home = Path(path)
+            (home / "bin").mkdir()
+            (home / "bin/termux-job-scheduler").touch()
+            (home / "bin/python").touch()
+            writer = code.Writer(home, home, home)
+            launcher = home / code.DOCK_HOME / "update-scheduled"
+            label = f"Pending Job {code.CODE_UPDATE_JOB_ID}: "
+            empty = SimpleNamespace(stdout="No jobs found\n")
+            registered = SimpleNamespace(stdout=f"{label}{launcher}    (periodic: 86400000ms) (while charging) (persisted)\n")
+            with patch.object(code, "run", side_effect=[empty, registered, registered]) as android:
+                self.assertEqual(code.schedule_code_update(home, home, writer, cancel=False)["status"], "scheduled")
+                command = android.call_args_list[1].args[0]
+                self.assertEqual(command[command.index("--charging") + 1], "true")
+                self.assertEqual(command[-2:], ["--persisted", "true"])
+            self.assertIn("update --auto", launcher.read_text(encoding="utf-8"))
+            subprocess.run(["bash", "-n", launcher], check=True)
+            with patch.object(code, "run", side_effect=[registered, registered, empty]) as android:
+                self.assertEqual(code.schedule_code_update(home, home, writer, cancel=True)["status"], "unscheduled")
+                self.assertIn("--cancel", android.call_args_list[1].args[0])
+            other = SimpleNamespace(stdout=f"{label}{home / 'another-task'}    (persisted)\n")
+            with patch.object(code, "run", return_value=other) as android:
+                with self.assertRaisesRegex(ValueError, "belongs to another script"):
+                    code.schedule_code_update(home, home, writer, cancel=False)
+                android.assert_called_once()

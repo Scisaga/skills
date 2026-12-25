@@ -107,3 +107,19 @@ bash skills/termux/scripts/run.sh standalone-code update --apply --version DEBIA
 - 缺少更新源时，按官方 Debian/Ubuntu 步骤在所用 guest 配置带 `Signed-By` 的仓库。索引未发布 UI 提示的版本时等仓库同步，再准备更新。缓存里的目标版本已清理时可重跑 `--prepare --version DEBIAN_PACKAGE_VERSION`。 [官方 APT 安装与更新](https://code.visualstudio.com/docs/setup/linux#updates)
 - 准备步骤留下签名验证过的索引和下载缓存。更新遵守桌面 `code_version` 与 APT hold，模拟若涉及其他包就停止并显示原因。安装阶段持有 Widget/Dock 会话锁，用确切版本与现有缓存执行升级。Xfce 的常规窗口也需要正常退出。
 - 以 `dpkg-query` 回读及原入口重开的 **Help → About** 验收版本，再核对原项目、设置、扩展和 Codex。若重开分配到其他槽位，走上面的项目和数据恢复流程。本次 Y900 以该流程从 `1.146.0` 更新到 `1.147.0`，并在重开后恢复原项目。
+
+## 自动更新
+
+Y900 的 Dock 入口使用 Debian 的 `code` 包。在原生 Termux 中，从持久保存的 skill 目录用 `--schedule` 注册 Termux:API 任务。Android 约每天调度一次，要求设备充电、电量和存储充足、非计费网络可用。任务可跨重启保留。Code 已运行时跳过当轮检查。有新版时先从 Microsoft APT 源验证并下载，再确认 Dock/Widget 会话锁可用且 Debian 的 Code 已退出，然后安装。下载期间打开 Code 时留待后续调度。现有版本固定和 APT hold 继续生效，使用稳定版自动升级时将桌面配置 `code_version` 设为 `stable`。 [Microsoft Linux 更新文档](https://code.visualstudio.com/docs/setup/linux#updates)
+
+```bash
+bash skills/termux/scripts/run.sh standalone-code update --schedule
+termux-job-scheduler --pending
+cat ~/.local/state/tablet-desktop/vscode-standalone/update.log
+# 停用此任务
+bash skills/termux/scripts/run.sh standalone-code update --unschedule
+```
+
+注册后验证调度确实执行并回读日志中的 `current`、`installed` 或 `deferred`。首次验收可直接运行 `~/.local/libexec/tablet-vscode/update-scheduled`，再单独确认 Android 的调度记录。
+
+扩展走编辑器自带的更新机制。VS Code 1.147 的 `extensions.autoUpdate` 默认是 `"on"`，`extensions.autoCheckUpdates` 默认是 `true`。检查日常 Dock 用户配置和已创建的独立窗口槽位。通过 VSIX 安装的扩展默认关闭单项自动更新，需要在该扩展的管理菜单中单独开启。Codex 由 Marketplace 扩展 `openai.chatgpt` 更新，设备能获得的版本取决于 Marketplace 的 ARM64 和编辑器版本兼容性。 [VS Code 扩展自动更新文档](https://code.visualstudio.com/docs/configure/extensions/extension-marketplace#_extension-autoupdate)
